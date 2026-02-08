@@ -1,0 +1,230 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Helper functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+    
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    
+    function hasUserData() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+    
+    function isSuperAdmin() {
+      return isAuthenticated() && hasUserData() && getUserData().role == 'super_admin';
+    }
+    
+    function isFranchiseOwner(franchiseId) {
+      return isAuthenticated() && hasUserData() && getUserData().franchiseId == franchiseId;
+    }
+    
+    function isBranchAdmin(branchId) {
+      return isAuthenticated() && hasUserData() && getUserData().branchId == branchId;
+    }
+    
+    function canAccessBranch(branchId) {
+      return isAuthenticated() && hasUserData() && (
+        isSuperAdmin() || 
+        (getUserData().role == 'franchise_owner' && 
+         exists(/databases/$(database)/documents/branches/$(branchId)) &&
+         get(/databases/$(database)/documents/branches/$(branchId)).data.clinicId != null &&
+         get(/databases/$(database)/documents/clinics/$(get(/databases/$(database)/documents/branches/$(branchId)).data.clinicId)).data.franchiseId == getUserData().franchiseId) ||
+        isBranchAdmin(branchId)
+      );
+    }
+    
+    // Users collection
+    match /users/{userId} {
+      allow read: if isAuthenticated() && (isOwner(userId) || isSuperAdmin());
+      // Allow create: own user OR if user doesn't exist in Firestore yet (for seed data)
+      allow create: if isAuthenticated() && (
+        isOwner(userId) || 
+        !exists(/databases/$(database)/documents/users/$(request.auth.uid))
+      );
+      allow update: if isAuthenticated() && (isOwner(userId) || isSuperAdmin());
+      allow delete: if isSuperAdmin();
+    }
+    
+    // Franchises collection
+    match /franchises/{franchiseId} {
+      allow read: if isAuthenticated() && (isSuperAdmin() || (hasUserData() && isFranchiseOwner(franchiseId)));
+      // Allow create: super admin OR owner (for registration) OR if no franchises exist yet (for seed data)
+      allow create: if isAuthenticated() && (
+        isSuperAdmin() || 
+        request.resource.data.ownerId == request.auth.uid || 
+        !exists(/databases/$(database)/documents/franchises)
+      );
+      allow update: if isAuthenticated() && (isSuperAdmin() || (hasUserData() && isFranchiseOwner(franchiseId)));
+      allow delete: if isSuperAdmin();
+    }
+    
+    // Clinics collection
+    match /clinics/{clinicId} {
+      allow read: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && (
+          (resource != null && isFranchiseOwner(resource.data.franchiseId)) ||
+          getUserData().clinicId == clinicId ||
+          (resource != null && resource.data.franchiseId == getUserData().franchiseId)
+        ))
+      );
+      // Allow create: super admin OR franchise owner (check franchise ownerId) OR if no clinics exist yet (for seed data)
+      allow create: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (exists(/databases/$(database)/documents/franchises/$(request.resource.data.franchiseId)) &&
+         get(/databases/$(database)/documents/franchises/$(request.resource.data.franchiseId)).data.ownerId == request.auth.uid) ||
+        (hasUserData() && isFranchiseOwner(request.resource.data.franchiseId)) ||
+        !exists(/databases/$(database)/documents/clinics)
+      );
+      allow update: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && isFranchiseOwner(resource.data.franchiseId))
+      );
+      allow delete: if isSuperAdmin();
+    }
+    
+    // Branches collection
+    match /branches/{branchId} {
+      allow read: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && (
+          canAccessBranch(branchId) ||
+          (getUserData().role == 'franchise_owner' && resource != null && 
+           exists(/databases/$(database)/documents/clinics/$(resource.data.clinicId)) &&
+           get(/databases/$(database)/documents/clinics/$(resource.data.clinicId)).data.franchiseId == getUserData().franchiseId)
+        ))
+      );
+      // Allow create: super admin OR franchise owner (check clinic->franchise->ownerId) OR if no branches exist yet (for seed data)
+      allow create: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (exists(/databases/$(database)/documents/clinics/$(request.resource.data.clinicId)) &&
+         exists(/databases/$(database)/documents/franchises/$(get(/databases/$(database)/documents/clinics/$(request.resource.data.clinicId)).data.franchiseId)) &&
+         get(/databases/$(database)/documents/franchises/$(get(/databases/$(database)/documents/clinics/$(request.resource.data.clinicId)).data.franchiseId)).data.ownerId == request.auth.uid) ||
+        (hasUserData() && exists(/databases/$(database)/documents/clinics/$(request.resource.data.clinicId)) &&
+         isFranchiseOwner(get(/databases/$(database)/documents/clinics/$(request.resource.data.clinicId)).data.franchiseId)) ||
+        !exists(/databases/$(database)/documents/branches)
+      );
+      allow update: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && canAccessBranch(branchId))
+      );
+      allow delete: if isSuperAdmin();
+    }
+    
+    // Conversations collection
+    match /conversations/{conversationId} {
+      // Allow read: super admin can read all without checking resource
+      // Others need to check branch access
+      allow read: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && (
+          (getUserData().role == 'franchise_owner' && resource != null && canAccessBranch(resource.data.branchId)) ||
+          (getUserData().role == 'branch_admin' && resource != null && resource.data.branchId == getUserData().branchId) ||
+          (resource != null && canAccessBranch(resource.data.branchId))
+        ))
+      );
+      
+      // Allow create: super admin OR branch access OR if no conversations exist yet (for seed data)
+      allow create: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && canAccessBranch(request.resource.data.branchId)) ||
+        !exists(/databases/$(database)/documents/conversations)
+      );
+      allow update: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && canAccessBranch(resource.data.branchId))
+      );
+      allow delete: if isSuperAdmin();
+    }
+    
+    // Messages collection
+    match /messages/{messageId} {
+      allow read: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && exists(/databases/$(database)/documents/conversations/$(resource.data.conversationId)) &&
+         canAccessBranch(get(/databases/$(database)/documents/conversations/$(resource.data.conversationId)).data.branchId))
+      );
+      // Allow create: super admin OR conversation access OR if no messages exist yet (for seed data)
+      allow create: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && exists(/databases/$(database)/documents/conversations/$(request.resource.data.conversationId)) &&
+         canAccessBranch(get(/databases/$(database)/documents/conversations/$(request.resource.data.conversationId)).data.branchId)) ||
+        !exists(/databases/$(database)/documents/messages)
+      );
+      allow update: if isSuperAdmin();
+      allow delete: if isSuperAdmin();
+    }
+    
+    // Customers collection
+    match /customers/{customerId} {
+      // Allow read: super admin can read all without checking resource
+      // Others need to check branch access
+      allow read: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && (
+          (getUserData().role == 'franchise_owner' && resource != null && canAccessBranch(resource.data.branchId)) ||
+          (getUserData().role == 'branch_admin' && resource != null && resource.data.branchId == getUserData().branchId) ||
+          (resource != null && canAccessBranch(resource.data.branchId))
+        ))
+      );
+      
+      // Allow create: super admin OR branch access OR if no customers exist yet (for seed data)
+      allow create: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && canAccessBranch(request.resource.data.branchId)) ||
+        !exists(/databases/$(database)/documents/customers)
+      );
+      allow update: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && canAccessBranch(resource.data.branchId))
+      );
+      allow delete: if isSuperAdmin();
+    }
+    
+    // Agents collection
+    match /agents/{agentId} {
+      allow read: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && canAccessBranch(resource.data.branchId))
+      );
+      // Allow create: super admin OR branch access OR if no agents exist yet (for seed data)
+      allow create: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && canAccessBranch(request.resource.data.branchId)) ||
+        !exists(/databases/$(database)/documents/agents)
+      );
+      allow update: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && canAccessBranch(resource.data.branchId))
+      );
+      allow delete: if isSuperAdmin();
+    }
+    
+    // Subscriptions collection
+    match /subscriptions/{subscriptionId} {
+      allow read: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (hasUserData() && isFranchiseOwner(resource.data.franchiseId))
+      );
+      // Allow create: super admin OR franchise owner (check franchise ownerId) OR if no subscriptions exist yet (for seed data)
+      allow create: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (exists(/databases/$(database)/documents/franchises/$(request.resource.data.franchiseId)) &&
+         get(/databases/$(database)/documents/franchises/$(request.resource.data.franchiseId)).data.ownerId == request.auth.uid) ||
+        (hasUserData() && isFranchiseOwner(request.resource.data.franchiseId)) ||
+        !exists(/databases/$(database)/documents/subscriptions)
+      );
+      allow update: if isSuperAdmin();
+      allow delete: if isSuperAdmin();
+    }
+  }
+}
